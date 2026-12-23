@@ -191,9 +191,9 @@ export default function ListScreen({ reference: ref, onSettings }: { reference: 
             return (
               <button key={w.id} type="button" onClick={() => pickView(WS_TAB + w.id)} aria-current={on} dir="auto"
                 style={{ borderBottom: `3px solid ${w.color}` }}
-                className={`flex min-w-0 flex-1 flex-col items-center rounded-t-lg px-0.5 py-1 leading-tight ${on ? "bg-accent text-white" : "bg-slate-100 text-slate-700"}`}>
-                <span className="w-full truncate text-center text-[11px] font-medium">{w.name}</span>
-                <span className="text-[11px]">({openCounts[w.id] ?? 0})</span>
+                className={`flex min-w-0 flex-1 flex-col items-center justify-between rounded-t-lg px-0.5 py-1 leading-tight ${on ? "bg-accent text-white" : "bg-slate-100 text-slate-700"}`}>
+                <span className="w-full break-words text-center text-sm font-medium">{w.name}</span>
+                <span className="text-sm">({openCounts[w.id] ?? 0})</span>
               </button>
             );
           })}
