@@ -160,7 +160,7 @@ Stack: React + Vite + Tailwind, served by the same Worker (Cloudflare Vite plugi
 
 Screens:
 1. **List** (main)
-   - Top: view switcher (system views first, then saved views). **From Claude** has no tab here; it stays available through the API and MCP.
+   - Top: view switcher: All, All, saved views and Archive in a scrolling row; below it, one two-line button per workstream, always on screen: name, then the open-item count in brackets, with the workstream color as an underline. A workstream button is All narrowed to that workstream. **From Claude** has no tab here; it stays available through the API and MCP.
    - Quick-add bar: type a title, Enter to add. Optional inline tokens: `+Mobile` (workstream), `@Ava` (person, must match name or alias, otherwise shows "unknown person, add?"), `#waiting` (tag). With no `+token`, the workstream is the view's single workstream if it has exactly one, otherwise Personal.
    - Row: tap the circle to toggle open/closed. Shows title, people initials, tags. The whole row is shaded with its workstream color (lighter when closed), and the workstream name appears in the row unless the list is grouped by workstream. Closed rows show strikethrough, muted.
    - Row menu: Edit, Resolve (closed only), Cancel.

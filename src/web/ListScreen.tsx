@@ -3,16 +3,17 @@ import { api } from "./api";
 import FilterSheet from "./FilterSheet";
 import ItemSheet from "./ItemSheet";
 import { resolveQuickAdd, type Resolved } from "./quickadd";
-import { ARCHIVE_VIEW_ID, type Item, type Reference } from "./types";
+import { ARCHIVE_VIEW_ID, type Item, type Reference, type View } from "./types";
 import { Button, CheckIcon, DotsIcon, FilterIcon, GearIcon, GripIcon, SearchIcon, guard, inputClass, notify } from "./ui";
 import { reorderKey } from "../worker/domain/ordering";
 import { groupItems, isGroupBy, type GroupBy } from "../worker/domain/group";
-import { applyFilter, compareItems, EMPTY_FILTER, isFilterEmpty, searchItems, VIEW_FROM_CLAUDE, type Filter } from "../worker/domain/views";
+import { applyFilter, compareItems, EMPTY_FILTER, isFilterEmpty, searchItems, VIEW_ALL, VIEW_FROM_CLAUDE, type Filter } from "../worker/domain/views";
 
 const readGroup = (viewId: string): GroupBy => {
   const v = localStorage.getItem(`group:${viewId}`);
   return isGroupBy(v) ? v : "none";
 };
+const WS_TAB = "ws:";
 const initials = (name: string) => [...name.trim()].slice(0, 2).join("").toUpperCase();
 
 type Drag = { id: string; group: string; startY: number; mids: number[]; openIds: string[]; idx: number; target: number };
@@ -21,11 +22,21 @@ const GROUP_LABELS: Record<GroupBy, string> = { none: "No grouping", workstream:
 export default function ListScreen({ reference: ref, onSettings }: { reference: Reference; onSettings: () => void }) {
   // "From Claude" stays available to the API and MCP, but has no tab here.
   const views = ref.views.filter((v) => v.id !== VIEW_FROM_CLAUDE);
+  // Tabs: All, one button per workstream, saved views, Archive. A workstream button is "All" narrowed to that workstream.
+  const liveWs = ref.workstreams.filter((w) => !w.archived);
+  const allView = views.find((v) => v.id === VIEW_ALL) ?? views[0];
+  const tabs: { id: string; name: string }[] = [
+    { id: allView.id, name: allView.name },
+    ...views.filter((v) => v.id !== allView.id && v.id !== ARCHIVE_VIEW_ID).map((v) => ({ id: v.id, name: v.name })),
+    ...views.filter((v) => v.id === ARCHIVE_VIEW_ID).map((v) => ({ id: v.id, name: v.name })),
+  ];
   const [viewId, setViewId] = useState(() => {
     const saved = localStorage.getItem("view");
-    return views.some((v) => v.id === saved) ? saved! : views[0].id;
+    return tabs.some((t) => t.id === saved) ? saved! : allView.id;
   });
-  const view = views.find((v) => v.id === viewId) ?? views[0];
+  const wsId = viewId.startsWith(WS_TAB) ? viewId.slice(WS_TAB.length) : null;
+  const baseView = wsId || !views.some((v) => v.id === viewId) ? allView : views.find((v) => v.id === viewId)!;
+  const view = wsId ? { ...baseView, workstream_ids: [wsId] } : baseView;
   const isArchive = view.id === ARCHIVE_VIEW_ID;
   const [search, setSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -33,6 +44,7 @@ export default function ListScreen({ reference: ref, onSettings }: { reference: 
   const [filterOpen, setFilterOpen] = useState(false);
   const [groupBy, setGroupByState] = useState<GroupBy>(() => readGroup(viewId));
   const [items, setItems] = useState<Item[]>([]);
+  const [openCounts, setOpenCounts] = useState<Record<string, number>>({});
   const [editing, setEditing] = useState<Item | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [dragView, setDragView] = useState<{ id: string; group: string; dy: number; target: number } | null>(null);
@@ -42,7 +54,12 @@ export default function ListScreen({ reference: ref, onSettings }: { reference: 
   const reload = useCallback(async () => {
     const r = await api<{ items: Item[] }>("GET", `/api/items?view_id=${encodeURIComponent(view.id)}`);
     setItems(r.items);
-  }, [view.id]);
+    // Open counts on the workstream buttons always come from "All", whichever tab is showing.
+    const all = view.id === allView.id ? r : await api<{ items: Item[] }>("GET", `/api/items?view_id=${encodeURIComponent(allView.id)}`);
+    const counts: Record<string, number> = {};
+    for (const i of all.items) if (i.status === "open") counts[i.workstream_id] = (counts[i.workstream_id] ?? 0) + 1;
+    setOpenCounts(counts);
+  }, [view.id, allView.id]);
 
   useEffect(() => {
     guard(reload());
@@ -59,18 +76,20 @@ export default function ListScreen({ reference: ref, onSettings }: { reference: 
     setMenuFor(null);
   };
   const setGroupBy = (g: GroupBy) => {
-    localStorage.setItem(`group:${view.id}`, g);
+    localStorage.setItem(`group:${viewId}`, g);
     setGroupByState(g);
   };
 
   const ws = (id: string) => ref.workstreams.find((w) => w.id === id);
-  const shown = searchItems(applyFilter(items, filter), search, {
+  const effectiveFilter: Filter = wsId ? { ...filter, workstream_ids: [wsId] } : filter;
+  const shown = searchItems(applyFilter(items, effectiveFilter), search, {
     person: (id) => ref.people.find((p) => p.id === id)?.name,
     tag: (id) => ref.tags.find((t) => t.id === id)?.name,
   });
   const groups = groupItems(shown, groupBy, ref);
   const narrowed = !!search.trim() || !isFilterEmpty(filter);
-  const closedCount = items.filter((i) => i.status === "closed").length;
+  const closedItems = items.filter((i) => i.status === "closed" && (!wsId || i.workstream_id === wsId));
+  const closedCount = closedItems.length;
 
   async function setStatus(item: Item, status: "open" | "closed" | "resolved" | "cancelled") {
     setMenuFor(null);
@@ -91,8 +110,15 @@ export default function ListScreen({ reference: ref, onSettings }: { reference: 
   }
 
   async function resolveClosed() {
-    const r = await api<{ count: number }>("POST", `/api/views/${view.id}/resolve-closed`);
-    notify(`Resolved ${r.count} item${r.count === 1 ? "" : "s"}.`);
+    let count: number;
+    if (wsId) {
+      // A workstream button covers part of "All", so resolve only that workstream's closed items.
+      for (const i of closedItems) await api("POST", `/api/items/${i.id}/status`, { status: "resolved" });
+      count = closedItems.length;
+    } else {
+      count = (await api<{ count: number }>("POST", `/api/views/${view.id}/resolve-closed`)).count;
+    }
+    notify(`Resolved ${count} item${count === 1 ? "" : "s"}.`);
     await reload();
   }
 
@@ -149,16 +175,30 @@ export default function ListScreen({ reference: ref, onSettings }: { reference: 
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur">
         <div className="flex items-center gap-2 px-3 pt-2">
           <nav className="flex min-w-0 flex-1 gap-1.5 overflow-x-auto pb-2" aria-label="Views">
-            {views.map((v) => (
-              <button key={v.id} type="button" onClick={() => pickView(v.id)} aria-current={v.id === view.id} dir="auto"
-                className={`shrink-0 rounded-full px-3 py-1 text-sm ${v.id === view.id ? "bg-accent text-white" : "text-slate-600"}`}>
-                {v.name}
+            {tabs.map((t) => (
+              <button key={t.id} type="button" onClick={() => pickView(t.id)} aria-current={t.id === viewId} dir="auto"
+                className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-sm ${t.id === viewId ? "bg-accent text-white" : "text-slate-600"}`}>
+                {t.name}
               </button>
             ))}
           </nav>
           <button type="button" onClick={onSettings} aria-label="Settings" className="mb-2 shrink-0 p-1 text-slate-500"><GearIcon /></button>
         </div>
-        {!isArchive && <QuickAdd reference={ref} viewId={view.id} onAdded={reload} />}
+        {/* One two-line button per workstream, always on screen: name, then (open count). */}
+        <nav className="flex gap-1 px-2 pb-2" aria-label="Workstreams">
+          {liveWs.map((w) => {
+            const on = viewId === WS_TAB + w.id;
+            return (
+              <button key={w.id} type="button" onClick={() => pickView(WS_TAB + w.id)} aria-current={on} dir="auto"
+                style={{ borderBottom: `3px solid ${w.color}` }}
+                className={`flex min-w-0 flex-1 flex-col items-center rounded-t-lg px-0.5 py-1 leading-tight ${on ? "bg-accent text-white" : "bg-slate-100 text-slate-700"}`}>
+                <span className="w-full truncate text-center text-[11px] font-medium">{w.name}</span>
+                <span className="text-[11px]">({openCounts[w.id] ?? 0})</span>
+              </button>
+            );
+          })}
+        </nav>
+        {!isArchive && <QuickAdd reference={ref} view={view} onAdded={reload} />}
         <div className="flex items-center gap-2 px-3 pb-2">
           <button type="button" onClick={() => { if (searchOpen) setSearch(""); setSearchOpen(!searchOpen); }} aria-label="Search" aria-pressed={searchOpen}
             className={`rounded-lg p-1.5 ${searchOpen || search ? "text-accent" : "text-slate-500"}`}><SearchIcon /></button>
@@ -274,11 +314,10 @@ export default function ListScreen({ reference: ref, onSettings }: { reference: 
   );
 }
 
-function QuickAdd({ reference: ref, viewId, onAdded }: { reference: Reference; viewId: string; onAdded: () => Promise<void> }) {
+function QuickAdd({ reference: ref, view, onAdded }: { reference: Reference; view: View; onAdded: () => Promise<void> }) {
   const [text, setText] = useState("");
   const [pending, setPending] = useState<Resolved | null>(null);
   const [error, setError] = useState("");
-  const view = ref.views.find((v) => v.id === viewId);
 
   async function create(r: Resolved, extraPeople: string[]) {
     await api("POST", "/api/items", { title: r.title, workstream_id: r.workstream_id, person_ids: [...r.person_ids, ...extraPeople], tags: r.tags });
